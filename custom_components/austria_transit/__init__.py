@@ -27,8 +27,12 @@ type AustriaTransitConfigEntry = ConfigEntry[AustriaTransitCoordinator]
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
     """Add the card JS to Lovelace resources if not already present."""
     try:
-        resources = hass.data.get("lovelace", {}).get("resources")
-        if resources is None:
+        lovelace = hass.data.get("lovelace")
+        if isinstance(lovelace, dict):
+            resources = lovelace.get("resources")
+        else:
+            resources = getattr(lovelace, "resources", None)
+        if resources is None or not hasattr(resources, "async_create_item"):
             _LOGGER.warning("Austria Transit: lovelace resources not available; add %s manually", _CARD_URL)
             return
         await resources.async_get_info()

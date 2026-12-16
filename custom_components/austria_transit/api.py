@@ -1,6 +1,7 @@
 """Austria Transit API client using ÖBB native HAFAS mgate."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import ssl
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from .const import API_BASE_DEFAULT, DEFAULT_DURATION, OEBB_AID
+from .const import API_BASE_DEFAULT, DEFAULT_DURATION, OEBB_AID, PRODUCT_TO_PCLS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,16 +27,18 @@ _INTERNAL_CODES = {"showAsEmergency"}
 
 # Map trimmed catOut value → our internal product type
 _CAT_TO_PRODUCT: dict[str, str] = {
-    "RJ": "nationalExpress", "ICE": "nationalExpress",
+    "RJX": "nationalExpress", "RJ": "nationalExpress", "ICE": "nationalExpress",
     "NJ": "nationalExpress", "EN": "nationalExpress",
-    "EC": "national", "IC": "national",
-    "D": "interregional",
+    "EC": "national", "IC": "national", "WB": "national", "RGJ": "national",
+    "D": "interregional", "IR": "interregional",
     "REX": "regional", "R": "regional", "CJX": "regional",
     "S": "suburban",
-    "BUS": "bus", "OBUS": "bus",
+    "BUS": "bus", "OBUS": "bus", "O-BUS": "bus",
     "U": "subway",
     "STR": "tram", "TRAM": "tram",
 }
+
+_LONG_DISTANCE_PRODUCTS = {"nationalExpress", "national", "interregional"}
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -65,14 +68,31 @@ class AustriaTransitAPI:
         }
 
     async def _post(self, payload: dict) -> dict:
-        async with self._session.post(
-            self._url,
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=15),
-            ssl=_SSL_CTX,
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.json(content_type=None)
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                async with self._session.post(
+                    self._url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                    ssl=_SSL_CTX,
+                ) as resp:
+                    resp.raise_for_status()
+                    return await resp.json(content_type=None)
+            except (aiohttp.ClientConnectionError, TimeoutError) as err:
+                last_err = err
+            except aiohttp.ClientResponseError as err:
+                if err.status < 500:
+                    raise
+                last_err = err
+            if attempt == 0:
+                _LOGGER.debug(
+                    "Transient error contacting Austria Transit API (%s), retrying",
+                    type(last_err).__name__,
+                )
+                await asyncio.sleep(1)
+        assert last_err is not None
+        raise last_err
 
     async def search_stops(self, query: str) -> list[dict[str, Any]]:
         """Search stops by name. Returns [{id, name, products}]."""
@@ -109,14 +129,16 @@ class AustriaTransitAPI:
         direction_text_filter: str | None = None,
         max_results: int = 20,
         duration: int = DEFAULT_DURATION,
+        products: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch departures from a stop.
 
         direction_stop_id: HAFAS stop ID used as dirLoc — the mgate filters
             server-side to only trips whose route passes through that stop.
 
-        line_filter: comma-separated short line names (e.g. "S2,REX").
-            Matched case-insensitively against nameS; OR logic.
+        line_filter: comma-separated line names, categories, or line numbers
+            (e.g. "S2,REX" or "120,130,140,160"). Matched case-insensitively
+            against exact line name, category prefix, or line identifier; OR logic.
 
         direction_text_filter: substring match on the terminus (dirTxt).
             Only useful when direction_stop_id is not set.
@@ -129,6 +151,10 @@ class AustriaTransitAPI:
         }
         if direction_stop_id:
             req["dirLoc"] = {"extId": direction_stop_id, "type": "S"}
+        if products:
+            mask = _products_to_pcls(products)
+            if mask:
+                req["jnyFltrL"] = [{"type": "PROD", "mode": "INC", "value": str(mask)}]
 
         data = await self._post(self._envelope([{"meth": "StationBoard", "req": req}]))
         svc = data["svcResL"][0]
@@ -164,7 +190,7 @@ class AustriaTransitAPI:
 
             direction: str = jny.get("dirTxt") or ""
 
-            if line_filters and not any(f in line_name.lower() for f in line_filters):
+            if line_filters and not _line_matches(line_name, prod_ctx, product, line_filters):
                 continue
             if direction_text_filter and direction_text_filter.lower() not in direction.lower():
                 continue
@@ -216,11 +242,15 @@ def _parse_dt(date_str: str, time_str: str | None, tz: timezone | None) -> datet
     if not time_str or not date_str:
         return None
     try:
+        days = 0
+        if len(time_str) == 8:
+            days = int(time_str[0:2])
+            time_str = time_str[2:]
         h = int(time_str[0:2])
         m = int(time_str[2:4])
         s = int(time_str[4:6]) if len(time_str) >= 6 else 0
         base = datetime.strptime(date_str, "%Y%m%d")
-        dt = base + timedelta(hours=h, minutes=m, seconds=s)
+        dt = base + timedelta(days=days, hours=h, minutes=m, seconds=s)
         return dt.replace(tzinfo=tz) if tz else dt
     except (ValueError, TypeError, IndexError):
         return None
@@ -239,12 +269,66 @@ def _cat_to_product(prod_ctx: dict) -> str:
     return _CAT_TO_PRODUCT.get(cat, "regional")
 
 
+def _line_matches(
+    line_name: str,
+    prod_ctx: dict[str, Any],
+    product: str,
+    line_filters: set[str],
+) -> bool:
+    """Return True if a departure matches any entry in line_filters."""
+    line_lower = line_name.strip().lower()
+    line_compact = line_lower.replace(" ", "")
+    parts = line_lower.split()
+    cat_out = (prod_ctx.get("catOut") or prod_ctx.get("catOutS") or "").strip().lower()
+    prod_line = (prod_ctx.get("line") or "").strip().lower()
+
+    for f in line_filters:
+        f_compact = f.replace(" ", "")
+        # 1. Exact line name match (also ignoring whitespace, e.g. "S3" == "S 3")
+        if f == line_lower or f_compact == line_compact:
+            return True
+        # 2. Category / prefix token match (e.g. "WB" -> "WB 111", "REX" -> "REX 1", "S" -> "S 3"/"S1")
+        if (parts and f == parts[0]) or (cat_out and f == cat_out):
+            return True
+        # 3. Line identifier match (e.g. "160" -> "Bus 160", but NOT "RJX 160" which has no line)
+        if prod_line:
+            if f == prod_line:
+                return True
+        elif product not in _LONG_DISTANCE_PRODUCTS and len(parts) >= 2 and f == parts[-1]:
+            return True
+    return False
+
+
+def _products_to_pcls(products: list[str]) -> int:
+    """Convert product type strings to a HAFAS PROD filter bitmask."""
+    mask = 0
+    for p in products:
+        mask |= PRODUCT_TO_PCLS.get(p, 0)
+    return mask
+
+
 def _pcls_to_products(pcls: int) -> list[str]:
-    """Convert pCls bitmask to list of product type strings."""
-    bits = {1: "nationalExpress", 4: "national", 8: "interregional",
-            16: "regional", 32: "suburban", 64: "bus",
-            128: "subway", 256: "tram", 512: "onCall"}
-    return [name for bit, name in bits.items() if pcls & bit]
+    """Convert pCls bitmask to deduplicated list of product type strings."""
+    bits = (
+        (1, "nationalExpress"),
+        (2, "nationalExpress"),
+        (4, "national"),
+        (8, "interregional"),
+        (16, "regional"),
+        (32, "suburban"),
+        (64, "bus"),
+        (128, "ferry"),
+        (256, "subway"),
+        (512, "tram"),
+        (1024, "onCall"),
+        (2048, "bus"),
+        (4096, "national"),
+    )
+    products: list[str] = []
+    for bit, name in bits:
+        if (pcls & bit) and name not in products:
+            products.append(name)
+    return products
 
 
 def _extract_remarks(msg_list: list[dict], rem_list: list[dict], him_list: list[dict]) -> list[dict]:

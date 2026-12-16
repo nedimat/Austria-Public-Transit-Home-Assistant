@@ -8,6 +8,24 @@ function operationalRemarks(remarks) {
   return remarks.filter(r => r && !AMENITY_CODES.has(r.code));
 }
 
+function rawMinutesUntil(dep) {
+  if (dep && dep.actual_time) {
+    const ts = Date.parse(dep.actual_time);
+    if (!Number.isNaN(ts)) {
+      return Math.ceil((ts - Date.now()) / 60000);
+    }
+  }
+  return dep ? dep.minutes_until : 0;
+}
+
+function liveMinutesUntil(dep) {
+  return Math.max(0, rawMinutesUntil(dep));
+}
+
+function liveDepartures(list) {
+  return (list || []).filter(d => rawMinutesUntil(d) >= 0);
+}
+
 const TRANSLATIONS = {
   de: {
     entity_label: 'Entität (Nächste-Abfahrt-Sensor)',
@@ -199,6 +217,24 @@ class AustriaTransitCard extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    this._stopTick();
+    this._tick = setInterval(() => {
+      if (this._hass && this._root) this._render();
+    }, 15000);
+  }
+
+  disconnectedCallback() {
+    this._stopTick();
+  }
+
+  _stopTick() {
+    if (this._tick) {
+      clearInterval(this._tick);
+      this._tick = null;
+    }
+  }
+
   getCardSize() { return 4; }
 
   _initShadow() {
@@ -215,7 +251,7 @@ class AustriaTransitCard extends HTMLElement {
       return;
     }
     const attrs = state.attributes;
-    const departures = (attrs.departure_list || []).slice(0, this._config.max_rows);
+    const departures = liveDepartures(attrs.departure_list).slice(0, this._config.max_rows);
     const title = this._config.title || attrs.stop_name || state.entity_id;
     const updated = state.last_updated
       ? `${t(hass,'updated')} ${new Date(state.last_updated).toLocaleTimeString(hass.language||'de-AT',{hour:'2-digit',minute:'2-digit'})}`
@@ -353,6 +389,24 @@ class AustriaTransitCommuteCard extends HTMLElement {
     this._render();
   }
 
+  connectedCallback() {
+    this._stopTick();
+    this._tick = setInterval(() => {
+      if (this._hass && this._root) this._render();
+    }, 15000);
+  }
+
+  disconnectedCallback() {
+    this._stopTick();
+  }
+
+  _stopTick() {
+    if (this._tick) {
+      clearInterval(this._tick);
+      this._tick = null;
+    }
+  }
+
   getCardSize() { return Math.max(3, this._config.legs.length + 1); }
 
   _initShadow() {
@@ -373,7 +427,7 @@ class AustriaTransitCommuteCard extends HTMLElement {
       }
 
       const attrs = state.attributes;
-      const deps = attrs.departure_list || [];
+      const deps = liveDepartures(attrs.departure_list);
       const first = deps[0];
       const second = deps[1];
       const label = leg.label || attrs.stop_name || leg.entity;
@@ -383,7 +437,8 @@ class AustriaTransitCommuteCard extends HTMLElement {
       if (!first) {
         mainHtml = `<div class="cl-none">${t(hass,'no_departures')}</div>`;
       } else {
-        const mins = first.minutes_until;
+        const mins = liveMinutesUntil(first);
+        const secondMins = second ? liveMinutesUntil(second) : 0;
         const delayed = first.delay_minutes > 0;
         const cancelled = first.cancelled;
         const remarks = operationalRemarks(first.remarks || []);
@@ -395,7 +450,7 @@ class AustriaTransitCommuteCard extends HTMLElement {
         else timeStr = `<span class="${delayed?'cl-delay':''}">${esc(first.time)}</span>${delayed?` <span class="cl-dlt">+${first.delay_minutes}</span>`:''}`;
 
         const nextDep = second
-          ? `<span class="cl-next">${t(hass,'further').replace('Weitere ','')||'next'}: ${second.minutes_until < 60 ? second.minutes_until+' '+t(hass,'min') : esc(second.time)}</span>`
+          ? `<span class="cl-next">${t(hass,'further').replace('Weitere ','')||'next'}: ${secondMins < 60 ? secondMins+' '+t(hass,'min') : esc(second.time)}</span>`
           : '';
 
         mainHtml = `
@@ -434,7 +489,7 @@ customElements.define('austria-transit-commute-card', AustriaTransitCommuteCard)
 // ─── Shared render helpers ────────────────────────────────────────────────────
 
 function renderHero(dep, cfg, hass) {
-  const mins = dep.minutes_until;
+  const mins = liveMinutesUntil(dep);
   const delayed = dep.delay_minutes > 0;
   const cancelled = dep.cancelled;
   const remarks = operationalRemarks(dep.remarks || []);
@@ -470,7 +525,7 @@ function renderHero(dep, cfg, hass) {
 }
 
 function renderRow(dep, cfg, hass) {
-  const mins = dep.minutes_until;
+  const mins = liveMinutesUntil(dep);
   const delayed = dep.delay_minutes > 0;
   const cancelled = dep.cancelled;
   const remarks = operationalRemarks(dep.remarks || []);
